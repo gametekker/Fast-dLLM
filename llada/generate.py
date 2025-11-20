@@ -209,6 +209,7 @@ def generate_with_dual_cache(model, prompt, steps=128, gen_length=128, block_len
 
     nfe = 0  
     for num_block in range(num_blocks):
+
         current_block_start = prompt.shape[1] + num_block * block_length
         current_block_end = current_block_start + block_length
 
@@ -230,7 +231,13 @@ def generate_with_dual_cache(model, prompt, steps=128, gen_length=128, block_len
         i = 1
         replace_position = torch.zeros_like(x, dtype=torch.bool)
         replace_position[:, current_block_start:current_block_end] = 1
+
+        print("BLOCK ", num_block)
+
         while True:
+
+            print("x: ",x.shape, x)
+
             if (x[:, current_block_start:current_block_end] == mask_id).sum() == 0:
                 break
             nfe += 1
@@ -238,21 +245,40 @@ def generate_with_dual_cache(model, prompt, steps=128, gen_length=128, block_len
             # cache position is the position between current_block_start and current_block_end
             logits = model(x[:, current_block_start:current_block_end], past_key_values=past_key_values, use_cache=True, replace_position=replace_position).logits
 
+            print("logits: ", logits.shape)
+
             if factor is None:
                 x0, transfer_index = get_transfer_index(logits, temperature, remasking, mask_index, 
                                                 x[:, current_block_start:current_block_end], num_transfer_tokens[:, i] if threshold is None else None, threshold)
             else:
                 x0, transfer_index = get_transfer_index_dynamic(logits, temperature, remasking, mask_index, 
                                                 x[:, current_block_start:current_block_end], None, factor)
+            print("transfer_index: ", transfer_index.shape, transfer_index)
             x[:, current_block_start:current_block_end][transfer_index] = x0[transfer_index]
             i += 1
+
+    print("x: ",x.shape, x)
 
     return x, nfe
 
 
 def get_transfer_index(logits, temperature, remasking, mask_index, x, num_transfer_tokens, threshold=None):
-    logits_with_noise = add_gumbel_noise(logits, temperature=temperature)
-    x0 = torch.argmax(logits_with_noise, dim=-1) # b, l
+
+    print("num_transfer_tokens: ", num_transfer_tokens)
+
+    useTopKSample=True
+    
+    if useTopKSample:
+        k=1000
+        topk_logits, topk_indices = torch.topk(logits, k, dim=-1)
+        probs = F.softmax(topk_logits, dim=-1)
+        og_shape = probs.shape
+        probs=probs.view(-1, og_shape[-1])
+        idcs = torch.multinomial(probs, num_samples=1).view(og_shape[:-1])
+        x0 = torch.gather(topk_indices,dim=-1,index=idcs.unsqueeze(-1)).squeeze(-1)
+    else:
+        logits_with_noise = add_gumbel_noise(logits, temperature=temperature)
+        x0 = torch.argmax(logits_with_noise, dim=-1) # b, l
 
     if remasking == 'low_confidence':
         p = F.softmax(logits.to(torch.float64), dim=-1)
@@ -269,9 +295,14 @@ def get_transfer_index(logits, temperature, remasking, mask_index, x, num_transf
     transfer_index = torch.zeros_like(x0, dtype=torch.bool, device=x0.device)
     if threshold is not None:
         num_transfer_tokens = mask_index.sum(dim=1, keepdim=True)
+    
+    print("confidence.shape[0]: ", confidence.shape[0])
+
     for j in range(confidence.shape[0]):
+        # retrieve indices of top-k confident tokens
         _, select_index = torch.topk(confidence[j], k=num_transfer_tokens[j])
         transfer_index[j, select_index] = True
+        # remove tokens with confidence lower than threshold
         if threshold is not None:
             for k in range(1, num_transfer_tokens[j]):
                 if confidence[j, select_index[k]] < threshold:
@@ -322,6 +353,9 @@ def main():
 
     model = LLaDAModelLM.from_pretrained('GSAI-ML/LLaDA-8B-Instruct', trust_remote_code=True, torch_dtype=torch.bfloat16).to(device).eval()
     tokenizer = AutoTokenizer.from_pretrained('GSAI-ML/LLaDA-8B-Instruct', trust_remote_code=True)
+    
+    print("Tokenizer vocab size:", tokenizer.vocab_size)
+    print("Model vocab size:", model.config.vocab_size if hasattr(model.config, 'vocab_size') else 'N/A')
 
     prompt = "Lily can run 12 kilometers per hour for 4 hours. After that, she runs 6 kilometers per hour. How many kilometers can she run in 8 hours?"
 
